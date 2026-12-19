@@ -52,7 +52,7 @@
           <div v-if="loadingConversations" class="chat-load-state" role="status">正在加载会话…</div>
           <div v-if="conversationError" class="chat-load-state is-error" role="alert">
             <span>{{ conversationError }}</span>
-            <n-button size="small" :disabled="loadingConversations" @click="loadConversations()">重新加载</n-button>
+            <n-button size="small" :disabled="loadingConversations" @click="loadConversations({ page: requestedConversationPage })">重新加载</n-button>
           </div>
           <div v-if="!loadingConversations && !conversationError && !conversations.length" class="empty-conversations">
             <UiState description="暂无对话记录，选择智能体开始新对话" />
@@ -94,6 +94,13 @@
               </div>
           </div>
         </div>
+        <nav v-if="conversationPageCount > 1" aria-label="会话分页" class="conversation-pagination">
+          <n-button size="small" :disabled="loadingConversations || conversationPage <= 1"
+            @click="loadConversations({ page: conversationPage - 1 })">上一页</n-button>
+          <span>第 {{ conversationPage }} / {{ conversationPageCount }} 页</span>
+          <n-button size="small" :disabled="loadingConversations || conversationPage >= conversationPageCount"
+            @click="loadConversations({ page: conversationPage + 1 })">下一页</n-button>
+        </nav>
       </aside>
       <div v-if="!embedded && !conversationNarrow && conversationsOpen" class="conversation-resizer" role="separator" tabindex="0"
         aria-label="调整会话列表宽度，左右方向键调整，Home 最窄，End 最宽，双击重置"
@@ -280,8 +287,8 @@
               </n-collapse>
               <p v-if="message.eventHistoryError" class="chat-load-state is-error" role="alert">
                 {{ message.eventHistoryError }}
-                <n-button size="small" :loading="loadingMessages"
-                  @click="loadChatHistory(activeConversationId, 1)">重试记录</n-button>
+                <n-button size="small" :loading="retryingEventId === String(message.requestId)"
+                  :disabled="loadingMessages || retryingEventId !== null" @click="retryHistoryEvents(message)">重试记录</n-button>
               </p>
               <ChatKnowledgeSources v-if="!message.isSend && knowledgeSources(message).length" :sources="knowledgeSources(message)"
                 :request-id="message.requestId" />
@@ -343,7 +350,7 @@
                   {{ executionPresentation({ status: message.status, reason: message.tokenUsage?.reason }).label }}
                 </span>
               </div>
-              <TurnUsage v-if="showTurnUsage(messages, message) && turnStatistics[message.requestId]"
+              <TurnUsage v-if="turnUsageIds.has(message.id) && turnStatistics[message.requestId]"
                 :turn="turnStatistics[message.requestId]" @trace="openUsageTrace" />
             </div>
           </div>
@@ -705,7 +712,8 @@ import ObservationTraceDrawer from '../../components/ai/ObservationTraceDrawer.v
 import { useChatRuns } from '../../shared/ui/useChatRuns';
 import { useChatInspection } from '../../shared/ui/useChatInspection';
 import { useConversationStatistics } from '../../shared/ui/useConversationStatistics';
-import { seconds, tokenValue, showTurnUsage } from '../../shared/ui/conversationObservation';
+import { seconds, tokenValue, turnUsageMessageIds } from '../../shared/ui/conversationObservation';
+import { fetchConversationPage, resolveConversationSelection } from '../../shared/ui/conversationList';
 import { message, confirm, warning } from '@/app/ui/feedback';
 import { getMyAIAppsALLList } from "../../api/ai/aiapps.js";
 import { getAIChatsMyPageData, addAIChats, updateAIChats, deleteAIChats, clearMyAIChats } from "../../api/ai/aichats.js";
@@ -744,6 +752,9 @@ const { sessionStatistics, turnStatistics, statisticsError, statisticsLoading, u
 watch(activeConversationId, () => { inspectionOpen.value = false; });
 const newMessage = ref("");
 const loadingConversations = ref(false);
+const conversationPage = ref(1);
+const requestedConversationPage = ref(1);
+const conversationPageCount = ref(1);
 const conversationError = ref('');
 const conversationMedia = window.matchMedia('(max-width: 768px)');
 const conversationNarrow = ref(conversationMedia.matches);
@@ -920,6 +931,7 @@ const { followLatest, hasUnreadUpdates, scrollToBottom, jumpToLatest, jumpToTurn
     if (!loadingMessages.value && hasMoreMessages.value) loadMoreMessages();
   },
 });
+const turnUsageIds = computed(() => turnUsageMessageIds(messages.value));
 const conversationTurns = computed(() => messages.value.filter(item => item.isSend === true).map(item => ({
   id: item.id,
   status: item.requestId === activeInspection.value.requestId && isSending.value ? activeExecution.value.label : '历史轮次',
@@ -1033,7 +1045,7 @@ const { isVoiceMode, showTextInVoiceMode, isRecording, isRecognizing, recognized
 
 // 分页相关变量
 const { currentPage, hasMoreMessages, loadingMessages, loadingHistoryPage, historyError,
-  historyUnavailable, loadChatHistory, loadMoreMessages, invalidateHistory } = useChatHistory({
+  historyUnavailable, loadChatHistory, loadMoreMessages, retryHistoryEvents, retryingEventId, invalidateHistory } = useChatHistory({
     activeConversationId, messages,
     isActiveConversation: (...args) => isActiveConversation(...args),
     captureReadingPosition, restoreReadingPosition, ensureChatRun, resetInspection,
@@ -1188,56 +1200,39 @@ let conversationLoadSeq = 0;
 const loadConversations = async (options = {}) => {
   if (props.embedded || !componentAlive) return;
   const seq = ++conversationLoadSeq;
+  const page = options.page ?? conversationPage.value;
+  requestedConversationPage.value = page;
   if (!options.silent) loadingConversations.value = true;
   try {
-    const response = await getAIChatsMyPageData({
-      pageNum: 1,
-      pageSize: 200,
-    });
+    const { rows, pageCount } = await fetchConversationPage(getAIChatsMyPageData, page);
     if (!componentAlive || seq !== conversationLoadSeq) return;
-
-    if (response && response.code === 200 && response.data) {
-      conversationError.value = '';
-      conversations.value = (response.data.data || []).filter(item => !deletedConversationIds.has(String(item.id))).map((item) => ({
-        id: item.id,
-        title: item.name,
-        lastMessage: item.lastMessage,
-        summary: item.labelSummary || '',
-        createdAt: item.createTime,
-        updatedAt: item.updateTime,
-        appId: item.appId == null || item.appId === "" ? item.appId : String(item.appId),
-      }));
-      labelManager.value?.refresh().catch(() => {});
-      const preferredId = options.preferredId;
-      const match = preferredId != null
-        ? conversations.value.find((item) => String(item.id) === String(preferredId))
-        : null;
-      const sameActive = (item) => item && String(item.id) === String(activeConversationId.value);
-      if (match) {
-        if (options.keepActive && sameActive(match)) {
-          activeConversation.value = match;
-        } else {
-          await selectConversation(match);
-        }
-      } else if (options.selectFirst && conversations.value[0]) {
-        await selectConversation(conversations.value[0]);
-      } else if (!activeConversationId.value && conversations.value[0]) {
-        await selectConversation(conversations.value[0]);
-      } else if (activeConversationId.value) {
-        const current = conversations.value.find((item) => String(item.id) === String(activeConversationId.value));
-        if (current) {
-          activeConversation.value = current;
-        }
-      }
-    } else {
-      throw new Error(response?.msg || "获取对话列表失败");
+    if (page > pageCount) {
+      await loadConversations({ ...options, page: pageCount });
+      return;
     }
+    conversationPageCount.value = pageCount;
+    conversationPage.value = page;
+    conversationError.value = '';
+    conversations.value = rows.filter(item => !deletedConversationIds.has(String(item.id))).map(item => ({
+      id: item.id,
+      title: item.name,
+      lastMessage: item.lastMessage,
+      summary: item.labelSummary || '',
+      createdAt: item.createTime,
+      updatedAt: item.updateTime,
+      appId: item.appId == null || item.appId === "" ? item.appId : String(item.appId),
+    }));
+    labelManager.value?.refresh().catch(() => {});
+    const { item, select } = resolveConversationSelection(conversations.value, activeConversationId.value,
+      options.preferredId, options.preserveSelection);
+    if (select) await selectConversation(item);
+    else if (item) activeConversation.value = item;
   } catch (error) {
-    if (seq !== conversationLoadSeq) return;
+    if (!componentAlive || seq !== conversationLoadSeq) return;
     console.error("加载对话列表失败:", error);
     conversationError.value = loadErrorText(error, '会话列表加载失败');
   } finally {
-    if (seq === conversationLoadSeq) loadingConversations.value = false;
+    if (componentAlive && seq === conversationLoadSeq) loadingConversations.value = false;
   }
 };
 
@@ -1368,8 +1363,9 @@ const createNewConversation = async (appId) => {
         created,
         ...conversations.value.filter((item) => String(item.id) !== String(snowflakeId)),
       ];
-      await selectConversation(created);
-      loadConversations({ preferredId: snowflakeId, keepActive: true, silent: true });
+      const selection = selectConversation(created);
+      loadConversations({ page: 1, preserveSelection: true, silent: true });
+      await selection;
     } else {
       throw new Error(response?.msg || "创建对话失败");
     }
@@ -2075,7 +2071,7 @@ const consumeOpenChat = async () => {
   }
   const chatId = draft?.chatId || draft?.id;
   if (!chatId) return;
-  await loadConversations({ preferredId: chatId });
+  await loadConversations({ page: 1, preferredId: chatId });
 };
 
 const switchConversationAgent = async (appId) => {
@@ -2185,6 +2181,9 @@ const confirmClearAllConversations = () => {
       if (activeConversationId.value) ids.add(String(activeConversationId.value));
       ids.forEach(forgetConversation);
       conversations.value = [];
+      conversationPage.value = 1;
+      requestedConversationPage.value = 1;
+      conversationPageCount.value = 1;
       activeConversationId.value = null;
       activeConversation.value = null;
       messages.value = [];

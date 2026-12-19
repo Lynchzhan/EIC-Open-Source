@@ -10,7 +10,7 @@ from eic.core.ids import new_id
 from eic.core.reference_ids import coerce_id, require_id
 
 from fastapi import BackgroundTasks, Depends, HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from eic.knowledge.ops import (
@@ -269,8 +269,13 @@ def bind_knowledge_extra_routes(app, *, current_principal, new_entity_id,
             if run and run.status not in {"ready", "cancelled", "superseded"}:
                 run.status = "superseded"
                 run.lease_until = None
-            # 新的 source revision 隔离旧 outbox，停止后重试不能复活旧事件。
-            document.source_revision += 1
+            # 重试沿用来源修订。关闭旧投递，避免迟到的消费者领取新的索引工作。
+            await session.execute(update(OutboxEvent).where(
+                OutboxEvent.entity_id == document.id, OutboxEvent.tenant_id == principal.tenant_id,
+                OutboxEvent.kind.in_(["knowledge-document", "document-embeddings"]),
+                OutboxEvent.consume_status.in_(["pending", "running"]),
+            ).values(status="sent", consume_status="completed", owner_token=None, lease_until=None,
+                     consume_token=None, consume_until=None, result={"status": "superseded"}))
             document.status = "queued_text" if document.content and not document.file_id else "queued"
             document.index_status = "pending"
             document.index_error = {}

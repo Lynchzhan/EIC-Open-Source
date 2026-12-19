@@ -21,10 +21,17 @@ class RegisterInput(BaseModel):
     position_id: int | None = Field(default=None, alias="positionId")
     registration_code: str = Field(default="", alias="registrationCode", max_length=128)
 
+MAX_PAGE_SIZE = 2_000
+# 即使使用最大页大小，页码换算成 SQL OFFSET 后也能放入有符号 64 位整数。
+MAX_PAGE_NUMBER = (2**63 - 1) // MAX_PAGE_SIZE + 1
+
+
 class PageInput(BaseModel):
+    """页码从 1 开始，默认每页 20 条，最多 2,000 条。"""
+
     model_config = ConfigDict(extra="allow", populate_by_name=True)
-    pageNum: int = Field(default=1, validation_alias=AliasChoices("pageNum", "page"))
-    pageSize: int = Field(default=20, validation_alias=AliasChoices("pageSize", "limit"))
+    pageNum: int = Field(default=1, ge=1, le=MAX_PAGE_NUMBER, validation_alias=AliasChoices("pageNum", "page"))
+    pageSize: int = Field(default=20, ge=1, le=MAX_PAGE_SIZE, validation_alias=AliasChoices("pageSize", "limit"))
     searchKey: str = Field(default="", validation_alias=AliasChoices("searchKey", "search"))
     parameter: Any = Field(default=None)
 

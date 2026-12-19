@@ -14,11 +14,13 @@ def test_initial_schema_migrates_into_an_empty_database(tmp_path: Path) -> None:
     environment["EIC_DATABASE_URL"] = f"sqlite+aiosqlite:///{database_path.as_posix()}"
 
     result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-X", "utf8", "-B", "-m", "alembic", "upgrade", "head"],
         cwd=Path(__file__).parents[1],
         env=environment,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        timeout=60,
         check=False,
     )
 
@@ -35,6 +37,20 @@ def test_initial_schema_migrates_into_an_empty_database(tmp_path: Path) -> None:
         observation_indexes = {
             row[1] for row in connection.execute("PRAGMA index_list(observability_events)")
         }
+        assert [row[2] for row in connection.execute("PRAGMA index_info(ix_chat_sessions_tenant_owner)")] == [
+            "tenant_id", "owner_id",
+        ]
+        assert [row[2] for row in connection.execute("PRAGMA index_info(ix_chat_messages_tenant_session_created_id)")] == [
+            "tenant_id", "session_id", "created_at", "id",
+        ]
+        history_plan = [row[3] for row in connection.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM chat_messages WHERE tenant_id = ? AND session_id = ? "
+            "AND session_id IN (SELECT id FROM chat_sessions WHERE tenant_id = ? AND owner_id = ?) "
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", (1, 1, 1, 1, 20, 0),
+        )]
+        assert any("ix_chat_messages_tenant_session_created_id" in step for step in history_plan)
+        assert any("ix_chat_sessions_tenant_owner" in step for step in history_plan)
+        assert not any("TEMP B-TREE" in step for step in history_plan)
 
     head = ScriptDirectory(str(Path(__file__).parents[1] / "migrations")).get_current_head()
     assert revision == (head,)
@@ -74,9 +90,9 @@ def test_0039_backup_copy_upgrades_and_preserves_business_rows(tmp_path):
                            EIC_ENVIRONMENT="testing", EIC_LANGFUSE_ENABLED="false")
         if os.environ.get("EIC_CANDIDATE_NETWORK_LOG"):
             environment["EIC_CANDIDATE_NETWORK_LOG"] = os.environ["EIC_CANDIDATE_NETWORK_LOG"]
-        result = subprocess.run([sys.executable, "-B", "-m", "alembic", "upgrade", revision],
+        result = subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "alembic", "upgrade", revision],
             cwd=Path(__file__).parents[1], env=environment, capture_output=True,
-            text=True, encoding="utf-8", timeout=60)
+            text=True, encoding="utf-8", timeout=60, check=False)
         assert result.returncode == 0, result.stderr
 
     migrate(original, "0039_model_search_mode")
@@ -95,6 +111,10 @@ def test_0039_backup_copy_upgrades_and_preserves_business_rows(tmp_path):
         assert "ix_sparse_terms_chunk" in {row[1] for row in connection.execute("PRAGMA index_list(knowledge_sparse_terms)")}
         indexes = {row[1] for row in connection.execute("PRAGMA index_list(langfuse_deliveries)")}
         assert "ix_langfuse_delivery_pending" in indexes
+        assert "ix_chat_sessions_tenant_owner" in {row[1] for row in connection.execute("PRAGMA index_list(chat_sessions)")}
+        assert "ix_chat_messages_tenant_session_created_id" in {
+            row[1] for row in connection.execute("PRAGMA index_list(chat_messages)")
+        }
         sql = "INSERT INTO langfuse_deliveries(event_key,destination,export_key,status,attempts,next_attempt_at,updated_at) VALUES(?,?,?,'pending',0,'2026-10-21','2026-10-21')"
         connection.execute(sql, ("e1", "d1", "x1"))
         import pytest

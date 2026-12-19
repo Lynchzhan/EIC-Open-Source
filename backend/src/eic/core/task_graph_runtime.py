@@ -256,7 +256,9 @@ class TaskRuntime:
             run.status, run.result = outcome, sanitize_tool_result(result)
             run.error_message = '' if outcome == 'success' else result['stopReason']
             run.finished_at = await database_now(session)
-            task.status, task.last_run_at = outcome, run.finished_at
+            task.last_run_at = run.finished_at
+            if task.status != 'schedule_held':
+                task.status = outcome
             lease.state = 'finished' if known else 'quarantined'
             await session.commit()
             return {'status': outcome, 'safeToRetry': False, 'task_id': self.task_id, 'run_id': self.run_id}
@@ -471,7 +473,9 @@ class TaskRuntime:
                 lease.state = 'released' if outcome == 'retrying' else 'finished'
             run.status, run.result, run.error_message = outcome, result, error
             run.finished_at = await database_now(session) if outcome != 'retrying' else None
-            task.status, task.last_run_at = outcome, await database_now(session)
+            task.last_run_at = await database_now(session)
+            if task.status != 'schedule_held':
+                task.status = outcome
             await session.commit()
             return outcome
 
@@ -485,7 +489,8 @@ class TaskRuntime:
         if run.status not in tasks.TERMINAL:
             run.status, run.error_message, run.finished_at = (
                 'uncertain', 'task_checkpoint_outcome_unknown', timestamp)
-            task.status = 'uncertain'
+            if task.status != 'schedule_held':
+                task.status = 'uncertain'
         return True
 
     async def recovery_gate_locked(self, session, lease, timestamp):

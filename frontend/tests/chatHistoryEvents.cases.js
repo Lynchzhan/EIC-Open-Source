@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { eventHistoryContent, restoreHistoryEvents } from '../src/shared/ui/chatHistoryEvents.js';
+import { applyHistoryEventRetry, eventHistoryContent, fetchHistoryEventContent, restoreHistoryEvents } from '../src/shared/ui/chatHistoryEvents.js';
 const event = (sequence, text, kind = 'aIToolsContentMsg') => ({ sequence, event: kind, payload: { text } });
-assert.deepEqual(eventHistoryContent(null), { aiToolsContent: '', aiReasoningContent: '' });
+assert.deepEqual(eventHistoryContent(null), { content: '', aiToolsContent: '', aiReasoningContent: '', reasoningConfig: null });
 assert.equal(eventHistoryContent([event(2, '完成'), event(1, '审批')]).aiToolsContent, '审批\n完成');
 assert.equal(eventHistoryContent([event(1, '一次'), event(1, '重复')]).aiToolsContent, '一次');
 assert.equal(eventHistoryContent([event(0, '无效'), event(-1, '无效'), event('2', '无效')]).aiToolsContent, '');
@@ -33,4 +33,22 @@ await restoreHistoryEvents(Array.from({ length: 13 }, (_, index) => ({ isSend: f
     --active; return { code: 200, data: [] };
   });
 assert.equal(maximum, 4);
-console.log('P3_HISTORY_EVENTS_PASSED checks=17');
+const oldRound = [
+  { id: 'new', requestId: 'latest', isSend: false, content: '最新回复' },
+  { id: 'old-user', requestId: 'older', isSend: true, status: 'failed', eventHistoryError: '读取失败' },
+  { id: 'old-answer', requestId: 'older', isSend: false, content: '已有回复', eventHistoryError: '读取失败' },
+];
+const retries = [];
+const events = await fetchHistoryEventContent('older', async id => {
+  retries.push(id);
+  return { code: 200, data: [event(1, '补回的工具记录')] };
+});
+const repaired = applyHistoryEventRetry(oldRound, 'older', events);
+assert.deepEqual(retries, ['older']);
+assert.equal(repaired[0], oldRound[0]);
+assert.equal(repaired[1].eventHistoryError, undefined);
+assert.equal(repaired[2].eventHistoryError, undefined);
+assert.equal(repaired[2].aiToolsContent, '补回的工具记录');
+assert.equal(repaired[2].content, '已有回复');
+assert.equal(applyHistoryEventRetry([oldRound[1]], 'older', events)[1].eventProjection, true);
+console.log('聊天历史事件用例通过');

@@ -20,6 +20,7 @@
 .sidebar-actions { display:flex; flex-wrap:wrap; gap:8px; }
 .sidebar-actions .n-button { min-height:36px; }
 .conversation-list { min-height:0; overflow:auto; padding:0 12px 24px; }
+.conversation-pagination { display:flex; flex-wrap:wrap; flex-shrink:0; justify-content:center; align-items:center; gap:8px; padding:8px 12px; margin-top:auto; }
 .conversation-item { display:flex; align-items:center; gap:4px; padding:10px 8px; margin-bottom:6px; border:1px solid transparent; border-radius:12px; }
 .conversation-item:hover { background:var(--eic-surface); }
 .conversation-item.active { background:var(--eic-primary-soft); border-color:var(--eic-line); }

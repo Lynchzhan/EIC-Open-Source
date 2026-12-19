@@ -319,6 +319,7 @@ async def _invoke(ctx, event):
             task_id = task.id
         return await workers.run_scheduled_task({**ctx, 'consume_token': event.consume_token}, task_id, event.tenant_id, event.entity_id)
     if event.kind in {"knowledge-document", "document-embeddings"}:
+        ctx["document_event_id"] = event.id
         async with SessionLocal() as session:
             document = await session.get(KnowledgeDocument, event.entity_id)
             base = await session.get(Resource, document.knowledge_base_id) if document else None

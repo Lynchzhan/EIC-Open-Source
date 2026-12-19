@@ -1,6 +1,6 @@
 """Provider reads and SSE heartbeats have independent lifecycles."""
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator
 
 from eic.core.async_cleanup import complete_cleanup as complete_cleanup
 
@@ -65,7 +65,7 @@ async def coalesce_text_stream(
 
 async def stream_with_heartbeats(
     stream: AsyncGenerator[str, None], *, heartbeat_interval: float = 8.0,
-) -> AsyncIterator[str | None]:
+) -> AsyncGenerator[str | None, None]:
     """Yield None for a heartbeat without replacing or cancelling the pending read."""
     if heartbeat_interval <= 0:
         raise ValueError("heartbeat_interval must be positive")

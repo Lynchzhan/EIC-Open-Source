@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict';
-import { tokenValue, seconds, traceLayout, checkedSession, checkedSessions, showTurnUsage, needsStatisticsSettlement } from '../src/shared/ui/conversationObservation.js';
+import { tokenValue, seconds, traceLayout, checkedSession, checkedSessions, turnUsageMessageIds, needsStatisticsSettlement } from '../src/shared/ui/conversationObservation.js';
 assert.equal(tokenValue({ value:0, complete:true }), '0');
 assert.equal(tokenValue({ value:null }), '未采集');
 assert.equal(tokenValue({ value:12, complete:false }), '12（部分）');
 assert.equal(seconds(0), '0 秒');
 assert.equal(seconds(null), '未采集');
 const messages = [{ id:1, requestId:'a', isSend:true }, { id:2, requestId:'a', isSend:false },
-  { id:3, requestId:'b', isSend:true }, { id:4, requestId:'a', isSend:false }];
-assert.equal(showTurnUsage(messages, messages[0]), false);
-assert.equal(showTurnUsage(messages, messages[1]), false);
-assert.equal(showTurnUsage(messages, messages[2]), true);
-assert.equal(showTurnUsage(messages, messages[3]), true);
+  { id:3, requestId:'b', isSend:true }, { id:4, requestId:'a', isSend:false }, { id:5, isSend:true }];
+assert.deepEqual(turnUsageMessageIds(messages), new Set([3, 4]));
 const now = Date.parse('2026-10-09T00:00:10Z');
 const recent = [{ isSend:true, requestId:'a', status:'completed', createdAt:'2026-10-09T00:00:00Z' }];
 assert.equal(needsStatisticsSettlement(recent, {}, now), true);

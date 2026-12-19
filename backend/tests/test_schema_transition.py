@@ -229,7 +229,15 @@ def test_no_original_run_starts_when_migrator_has_uncertain_outcome(case):
     assert not operations.old_started and result['manualRecoveryRequired']
 
 
-def test_real_versioned_migrations_preserve_business_tables_twice(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('source_head', 'target_head'), [
+    (transition.FROM_HEAD, transition.TO_HEAD),
+    (transition.MEMORY_HEAD, transition.CHAT_HISTORY_HEAD),
+    (transition.FROM_HEAD, transition.CHAT_HISTORY_HEAD),
+    (transition.TO_HEAD, transition.CHAT_HISTORY_HEAD),
+])
+def test_real_versioned_migrations_preserve_business_tables_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_head: str, target_head: str,
+) -> None:
     from alembic import command
     from alembic.config import Config
     from eic.core.config import get_settings
@@ -241,11 +249,11 @@ def test_real_versioned_migrations_preserve_business_tables_twice(tmp_path, monk
     config.set_main_option('prepend_sys_path', str(ROOT / 'backend/src'))
     config.set_main_option('path_separator', 'os')
     try:
-        command.upgrade(config, transition.FROM_HEAD)
+        command.upgrade(config, source_head)
         before = transition.database_record(database)
         assert len(before['tables']) > 30
         for _ in range(2):
-            command.upgrade(config, transition.TO_HEAD)
+            command.upgrade(config, target_head)
             transition.assert_upgraded(before, transition.database_record(database))
     finally:
         get_settings.cache_clear()

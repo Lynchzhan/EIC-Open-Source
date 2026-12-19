@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from eic.models import KnowledgeBase
 from eic.models import KnowledgeChunk
 from eic.models import KnowledgeDocument
+from eic.api.schemas import MAX_PAGE_SIZE
 from eic.api.schemas import PageInput as PageInput
 from eic.core.authentication import Principal
 from fastapi import Request
@@ -41,6 +42,8 @@ from eic.core.runtime_refs import require_runtime_model
 from eic.knowledge.ops import retrieval_public_fields
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.orm import load_only
+from sqlalchemy.sql.elements import ColumnElement
 from urllib.parse import urlsplit
 from eic.core.file_access import valid_file_id
 from eic.ai.skill_manager import validate_skill_archive
@@ -267,6 +270,7 @@ def bind_routes(app, *, dependencies: Dependencies, runtime: RuntimeBindings, cu
 
 
     async def resource_page(resource_type: str, page: PageInput, principal: Principal, session: AsyncSession, type_filter: str | None = None, skip_permission: bool = False) -> dict[str, Any]:
+        """查询可见资源的总数和当页记录，并补齐页面所需关联数据。"""
         if resource_type in {"http_logs", "os_logs"}:
             permission = "system.permission.read"
         elif resource_type == "skills":
@@ -284,28 +288,55 @@ def bind_routes(app, *, dependencies: Dependencies, runtime: RuntimeBindings, cu
             criteria.append(Resource.owner_id == principal.user_id)
         if page.searchKey:
             criteria.append(Resource.name.contains(page.searchKey))
-        rows = list(await session.scalars(select(Resource).where(*criteria).order_by(Resource.updated_at.desc())))
-        items = [serialize_resource(item) for item in rows]
-        if type_filter:
-            aliases = message_type_aliases(type_filter)
-            items = [item for item in items if str(item.get("type") or item.get("sysMsgType") or "") in aliases]
+        wanted = None
         if resource_type == "skills":
             wanted = dependencies.skill_tool_type_value(page.parameter)
             if wanted is None:
-                extra = getattr(page, "model_extra", None) or {}
-                wanted = dependencies.skill_tool_type_value(extra.get("skillToolType"))
-            if wanted is not None:
-                items = [item for item in items if dependencies.skill_tool_type_value(item.get("skillToolType")) == wanted]
-        total = len(items)
-        start = max((page.pageNum - 1) * page.pageSize, 0)
-        items = items[start:start + page.pageSize]
+                wanted = dependencies.skill_tool_type_value((page.model_extra or {}).get("skillToolType"))
+        start = (page.pageNum - 1) * page.pageSize
+        order = (Resource.updated_at.desc(), Resource.id.desc())
+        query = select(Resource).where(*criteria).order_by(*order)
+        if type_filter or wanted is not None:
+            total, page_ids = await filter_resource_page(session, criteria, start, page.pageSize, type_filter, wanted)
+            rows = list(await session.scalars(query.where(Resource.id.in_(page_ids)))) if page_ids else []
+        else:
+            total = await session.scalar(select(func.count()).select_from(Resource).where(*criteria)) or 0
+            rows = list(await session.scalars(query.offset(start).limit(page.pageSize))) if start < total else []
+        items = [serialize_resource(row) for row in rows]
         if resource_type == "messages":
-            states = await receipts(session, principal.tenant_id, principal.user_id, [int(item["id"]) for item in items])
-            original_data = {row.id: row.data or {} for row in rows}
-            for item in items:
-                item.update(read_fields(original_data[int(item["id"])], states.get(int(item["id"]))))
+            states = await receipts(session, principal.tenant_id, principal.user_id, [row.id for row in rows])
+            for row, item in zip(rows, items, strict=True):
+                item.update(read_fields(row.data or {}, states.get(row.id)))
         await enrich_resource_items(resource_type, items, session, principal.tenant_id)
         return dependencies.page_result(items, page, total)
+
+
+    async def filter_resource_page(
+        session: AsyncSession, criteria: list[ColumnElement[bool]], start: int, page_size: int,
+        message_type: str | None, skill_type: int | None,
+    ) -> tuple[int, list[int]]:
+        """按已有 JSON 类型规则计数，只保存当页资源 ID。"""
+        aliases = message_type_aliases(message_type)
+        page_ids: list[int] = []
+        total = 0
+        # 历史记录同时使用数字、字符串别名和缺省字段。复用 Python 归一化以保持各数据库结果一致。
+        projection = select(Resource).options(load_only(Resource.id, Resource.data)).where(*criteria).order_by(
+            Resource.updated_at.desc(), Resource.id.desc(),
+        )
+        result = await session.stream_scalars(projection.execution_options(yield_per=MAX_PAGE_SIZE))
+        try:
+            async for row in result:
+                data = row.data or {}
+                if message_type and normalize_message_type(data.get("type") or data.get("sysMsgType")) not in aliases:
+                    continue
+                if skill_type is not None and dependencies.skill_tool_type_value(data.get("skillToolType")) != skill_type:
+                    continue
+                if start <= total < start + page_size:
+                    page_ids.append(row.id)
+                total += 1
+        finally:
+            await result.close()
+        return total, page_ids
 
 
     async def enrich_resource_items(resource_type: str, items: list[dict[str, Any]], session: AsyncSession, tenant_id: int) -> None:

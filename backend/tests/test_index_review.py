@@ -181,6 +181,54 @@ def test_explicit_retry_requires_acknowledgment_and_preserves_history(tmp_path, 
     asyncio.run(run())
 
 
+def test_retry_keeps_active_source_and_fences_replaced_consumer(tmp_path, monkeypatch):
+    from eic import main
+    from eic.core import authorization, outbox
+    from eic.knowledge.candidates import allowed_documents
+    from eic.models import OutboxEvent
+    from fastapi import BackgroundTasks
+    from fastapi.routing import APIRoute
+
+    async def run():
+        async with fixture(tmp_path, monkeypatch) as sessions:
+            projection(monkeypatch)
+            monkeypatch.setattr(main, "SessionLocal", sessions)
+            monkeypatch.setattr(outbox, "SessionLocal", sessions)
+            active = (await indexing.process_knowledge_document({}, 20, 1))["index_version"]
+            assert (await indexing.process_document_embeddings({}, 20, 1))["status"] == "ready"
+            async with sessions() as s:
+                kb = await s.get(KnowledgeBase, 10)
+                kb.retrieval_config = {**kb.retrieval_config, "childSize": 20}
+                old_event_id = await outbox.stage_document(s, 20, 1)
+                stale_event = await s.get(OutboxEvent, old_event_id)
+                stale_event.consume_status, stale_event.consume_token = "running", "old-consumer"
+                await s.commit()
+            failed = (await indexing.process_knowledge_document({}, 20, 1))["index_version"]
+            await indexing.record_failure(20, 1, failed, "interrupted", "embedding")
+            monkeypatch.setattr(authorization, "has_permission", AsyncMock(return_value=True))
+            routes = {route.path: route.endpoint for route in main.app.routes if isinstance(route, APIRoute)}
+            actor = main.Principal(11, 1, "fixture", True)
+            async with sessions() as s:
+                response = await routes["/api/AIKmss/RetryDocument"](
+                    {"id": 20, "acknowledgeDuplicateCall": True}, BackgroundTasks(), principal=actor, session=s)
+                assert response["queued"] == 1
+                observed = (await allowed_documents(s, 1, 10))[20]
+                assert observed.active_index_version == active
+                old_event = await s.get(OutboxEvent, old_event_id)
+                assert old_event.consume_status == "completed" and old_event.result == {"status": "superseded"}
+            stale = await outbox._invoke({}, stale_event)
+            assert stale["status"] == "superseded"
+            replacement = (await outbox.consume_event({}, int(response["jobId"]), 1))["index_version"]
+            assert replacement not in {active, failed}
+            await indexing.record_failure(20, 1, replacement, "interrupted", "embedding")
+            async with sessions() as s:
+                assert (await allowed_documents(s, 1, 10))[20].active_index_version == active
+                await routes["/api/AIKmss/UpdateDocument"](
+                    {"id": 20, "content": "new user content"}, BackgroundTasks(), principal=actor, session=s)
+                assert 20 not in await allowed_documents(s, 1, 10)
+    asyncio.run(run())
+
+
 def test_failed_projection_cleanup_preserves_active_and_relational_history(tmp_path, monkeypatch):
     from eic.models import KnowledgeChunk
     async def run():

@@ -25,10 +25,14 @@ export function seconds(value) {
     ? `${new Intl.NumberFormat('zh-CN', { maximumFractionDigits:2 }).format(value / 1000)} 秒` : '未采集';
 }
 
-export function showTurnUsage(messages, message) {
-  if (!message.requestId) return false;
-  const replies = messages.filter(item => item.requestId === message.requestId && item.isSend === false);
-  return replies.length ? replies.at(-1).id === message.id : message.isSend === true;
+/** 按请求记录用量卡片应显示在哪条消息上。 */
+export function turnUsageMessageIds(messages) {
+  const owners = new Map();
+  for (const message of messages) {
+    if (message.requestId && message.isSend === false) owners.set(message.requestId, message.id);
+  }
+  return new Set(messages.filter(message => message.requestId && (owners.has(message.requestId)
+    ? owners.get(message.requestId) === message.id : message.isSend === true)).map(message => message.id));
 }
 
 export function needsStatisticsSettlement(messages, turns, now = Date.now()) {

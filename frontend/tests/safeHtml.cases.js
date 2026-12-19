@@ -1,4 +1,4 @@
-// 浏览器 DOM 回归源码，当前未执行。由后续隔离浏览器 harness 导入。
+// 启动 Vite 后在 /tests/safeHtml.html 运行浏览器 DOM 用例。
 import { sanitizeRichHtml, safeContentUrl } from '../src/utils/safeHtml.js';
 
 export const cases = [

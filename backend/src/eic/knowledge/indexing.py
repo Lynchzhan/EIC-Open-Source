@@ -4,9 +4,11 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from eic.ai.embeddings import (
@@ -31,7 +33,7 @@ from eic.knowledge.ingestion_documents import (
 from eic.knowledge.mineru import MinerUError, extraction_parameters
 from eic.knowledge.strategy import chunk_settings_from_base, merge_retrieval_config
 from eic.knowledge.text_splitters import splitter_parameter_snapshot
-from eic.models import AIModel, KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeIngestionRun, Resource
+from eic.models import AIModel, KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeIngestionRun, OutboxEvent, Resource
 from eic.vector.contracts import ProjectionContractError, check_projection_dimensions
 from eic.vector.pgvector_store import ChunkRecord, PgVectorStore
 
@@ -411,6 +413,15 @@ async def activate(session, document, run, *, lexical=False):
     await refresh_base_status(session, document.knowledge_base_id, document.tenant_id)
 
 
+async def _owns_document_event(session: AsyncSession, ctx: Mapping[str, object]) -> bool:
+    """持有 allocator 写锁时检查当前投递，避免已替换的消费者再创建索引。"""
+    event_id = ctx.get("document_event_id")
+    if event_id is None:
+        return True
+    event = await session.get(OutboxEvent, event_id, populate_existing=True)
+    return bool(event and event.consume_status == "running" and event.consume_token == ctx.get("consume_token"))
+
+
 async def process_knowledge_document(ctx, document_id, tenant_id):
     version = None
     preflight_revision = None
@@ -419,6 +430,8 @@ async def process_knowledge_document(ctx, document_id, tenant_id):
     try:
         async with SessionLocal() as session:
             await await_document_capacity(session, document_id, tenant_id)
+            if not await _owns_document_event(session, ctx):
+                return {"status": "superseded", "document_id": document_id}
             document = await session.get(KnowledgeDocument, document_id, populate_existing=True)
             if document is None or document.tenant_id != tenant_id or document.is_deleted:
                 raise ValueError("document_unavailable")
@@ -437,7 +450,8 @@ async def process_knowledge_document(ctx, document_id, tenant_id):
             fingerprint = digest({"parameters": parameters, "revision": document.source_revision,
                                   "content": document.content, "file": document.file_id, "name": document.source_name})
             active = await session.get(KnowledgeIngestionRun, document.active_index_version)
-            if (active and active.parameter_hash == fingerprint and active.status in {"ready", "parsed"}
+            if (document.status not in {"queued", "queued_text"}
+                    and active and active.parameter_hash == fingerprint and active.status in {"ready", "parsed"}
                     and document.active_source_revision == document.source_revision):
                 return {"status": document.status, "document_id": document_id,
                         "index_version": active.id, "unchanged": True}
@@ -573,6 +587,8 @@ async def process_document_embeddings(ctx, document_id, tenant_id):
     try:
         async with SessionLocal() as session:
             await await_document_capacity(session, document_id, tenant_id)
+            if not await _owns_document_event(session, ctx):
+                return {"status": "superseded", "document_id": document_id}
             document = await session.get(KnowledgeDocument, document_id, populate_existing=True,
                 options=[defer(KnowledgeDocument.content, raiseload=True)])
             if document is None or document.tenant_id != tenant_id or document.is_deleted:

@@ -16,11 +16,21 @@ ADDED_TABLES = frozenset({'revoked_sessions', 'langfuse_deliveries',
                           'knowledge_sparse_chunks', 'knowledge_sparse_terms'})
 MEMORY_HEAD = '0042_memory_search'
 MEMORY_TABLES = frozenset({'memory_search_documents', 'memory_search_terms', 'memory_projection_receipts'})
-# 仅允许明确审查过的纯加表路径；旧冻结计划仍使用原来的精确合同。
+CHAT_HISTORY_HEAD = '0043_chat_history_indexes'
+CHAT_HISTORY_INDEX_SQL = {
+    'ix_chat_sessions_tenant_owner':
+        'CREATE INDEX ix_chat_sessions_tenant_owner ON chat_sessions (tenant_id, owner_id)',
+    'ix_chat_messages_tenant_session_created_id':
+        'CREATE INDEX ix_chat_messages_tenant_session_created_id ON chat_messages (tenant_id, session_id, created_at, id)',
+}
+# 仅允许明确支持的纯加表或加索引路径；旧计划保留原有合同。
 ALLOWED_TRANSITIONS = {
     (FROM_HEAD, TO_HEAD): ADDED_TABLES,
     (FROM_HEAD, MEMORY_HEAD): ADDED_TABLES | MEMORY_TABLES,
     (TO_HEAD, MEMORY_HEAD): MEMORY_TABLES,
+    (FROM_HEAD, CHAT_HISTORY_HEAD): ADDED_TABLES | MEMORY_TABLES,
+    (TO_HEAD, CHAT_HISTORY_HEAD): MEMORY_TABLES,
+    (MEMORY_HEAD, CHAT_HISTORY_HEAD): frozenset(),
 }
 
 
@@ -134,7 +144,8 @@ def validate_transition(plan, manifest):
     require(re.fullmatch(r'sha256:[a-f0-9]{64}', manifest['images']['backend']['digest']), '候选镜像ID无效')
 
 
-def assert_upgraded(before, after):
+def assert_upgraded(before: dict, after: dict) -> None:
+    """校验升级路径和业务行保留，并确认聊天历史索引定义。"""
     added = ALLOWED_TRANSITIONS.get((before['head'], after['head']))
     require(added is not None, '迁移head不匹配')
     require(set(after['tables']) == set(before['tables']) | added, '迁移表集合超出批准范围')
@@ -142,6 +153,11 @@ def assert_upgraded(before, after):
     require(all(after['tables'][key] == value for key, value in before['tables'].items()), '原业务表被修改')
     require(all(after['tables'][name]['count'] == 0 for name in added), 'schema迁移不允许业务回填')
     require(all(after['objects'].get(key) == value for key, value in before['objects'].items()), '原索引或触发器被修改')
+    if after['head'] == CHAT_HISTORY_HEAD:
+        require(all(after['objects'].get(name) == hashlib.sha256(sql.encode()).hexdigest()
+                    for name, sql in CHAT_HISTORY_INDEX_SQL.items()), '聊天历史索引缺失或定义不符')
+        if before['head'] == MEMORY_HEAD:
+            require(set(after['objects']) == set(before['objects']) | CHAT_HISTORY_INDEX_SQL.keys(), '增量索引超出批准范围')
     require(after['sequences'] == before['sequences'], '原自增序列被修改')
 
 

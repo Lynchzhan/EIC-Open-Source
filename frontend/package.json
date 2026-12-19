@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build && node scripts/audit-bundle.mjs",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json",
-    "check": "npm run review:source && npm run typecheck",
+    "check": "npm run review:source && npm run typecheck && npm test",
+    "test": "node scripts/run-cases.mjs",
     "review:source": "node scripts/review-source.mjs",
     "review:codegen": "node scripts/review-codegen-source.mjs",
     "preview": "vite preview"

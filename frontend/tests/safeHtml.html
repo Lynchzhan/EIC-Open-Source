@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>富文本渲染 DOM 验收</title></head>
+<body>
+  <p id="result" role="status">正在运行富文本渲染用例。</p>
+  <script type="module">
+    import { runSafeHtmlCases } from './safeHtml.cases.js';
+
+    const status = document.getElementById('result');
+    try {
+      const { passed } = runSafeHtmlCases();
+      status.textContent = `${passed} 个富文本渲染 DOM 用例通过。`;
+      status.dataset.result = 'pass';
+    } catch (error) {
+      status.textContent = `用例失败：${error.message}`;
+      status.dataset.result = 'fail';
+      throw error;
+    }
+  </script>
+</body>
+</html>

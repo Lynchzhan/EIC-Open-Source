@@ -1,7 +1,79 @@
 import asyncio
 import json
-from sqlalchemy import select
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import event, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_id_generation_safety import fixture_db
+
+
+def test_stream_releases_authentication_connection_before_first_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eic.api import chat_stream
+    from eic.core.authentication import Principal
+    from eic.core.runtime_bindings import RuntimeBindings
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///" + (tmp_path / "stream.db").as_posix(), pool_size=1, max_overflow=0, pool_timeout=1,
+    )
+    sessions = async_sessionmaker(engine)
+    app = FastAPI()
+    trace: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "checkout")
+    def checkout(*_: object) -> None:
+        trace.append("checkout")
+
+    @event.listens_for(engine.sync_engine, "checkin")
+    def checkin(*_: object) -> None:
+        trace.append("checkin")
+
+    async def identity() -> Principal:
+        return Principal(11, 1, "fixture", False)
+
+    async def request_session() -> AsyncIterator[AsyncSession]:
+        async with sessions() as session:
+            yield session
+
+    async def resolve_identity(_: object, session: AsyncSession) -> Principal:
+        await session.execute(text("SELECT 1"))
+        return await identity()
+
+    async def allowed(*_: object) -> None:
+        pass
+
+    async def events(*_: object) -> AsyncIterator[str]:
+        trace.append("stream")
+        async with sessions() as session:
+            await session.execute(text("SELECT 1"))
+        yield "data: fixture\n\n"
+
+    monkeypatch.setattr(chat_stream, "decode_access_token", lambda _: {})
+    monkeypatch.setattr(chat_stream, "resolve_identity", resolve_identity)
+    app.dependency_overrides[chat_stream.get_session] = request_session
+
+    def unavailable() -> None:
+        return None
+
+    runtime = RuntimeBindings(unavailable, lambda: sessions, lambda: engine, unavailable, unavailable,
+                              lambda: tmp_path, lambda: tmp_path, unavailable)
+    dependencies = chat_stream.Dependencies(allowed, allowed, allowed, allowed, allowed, events)
+    chat_stream.bind_routes(app, dependencies=dependencies, runtime=runtime, current_principal=identity)
+
+    with TestClient(app) as client:
+        assert client.portal is not None
+        try:
+            response = client.get("/api/AIChatHistorys/Stream?requestId=fixture", headers={"Authorization": "Bearer fixture"})
+        finally:
+            client.portal.call(engine.dispose)
+    assert response.status_code == 200
+    assert response.text == "data: fixture\n\n"
+    assert trace == ["checkout", "checkin", "stream", "checkout", "checkin"]
 
 
 def test_disconnect_reconnect_only_one_producer(monkeypatch, tmp_path):

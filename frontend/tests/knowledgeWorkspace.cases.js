@@ -22,10 +22,10 @@ for (const [key, expected] of [[0, 'pending'], ['0', 'pending'], [1, 'processing
   ['1', 'processing'], [2, 'ready'], ['2', 'ready'], [3, 'failed'], ['3', 'failed']]) {
   equal(knowledgeStatus(key).key, expected);
 }
-for (const key of ['failed', 'uncertain', 'legacy']) {
+for (const key of ['failed', 'uncertain', 'legacy', 'cancelled', 'parsed']) {
   equal(canRetryDocument({ id: '1', statusKey: key }), true);
 }
-for (const key of ['queued', 'processing', 'ready', 'staged', 'parsed']) {
+for (const key of ['queued', 'processing', 'ready', 'staged']) {
   equal(canRetryDocument({ id: '1', statusKey: key }), false);
 }
 equal(canRetryDocument({ statusKey: 'failed' }), false);

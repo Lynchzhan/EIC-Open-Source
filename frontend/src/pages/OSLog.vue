@@ -63,6 +63,7 @@ import {
 } from '@/app/ui/icons';
 import { message } from '@/app/ui/controls'; 
 import { GetOSLogPageData } from "@/api/log"; 
+import { useLogPage } from '@/shared/ui/useLogPage';
 // 隐藏的列
 const hiddenColumns = ref([]); 
 // 计算可见列
@@ -79,8 +80,6 @@ const toggleColumn = (dataIndex, visible) => {
     hiddenColumns.value.push(dataIndex);
   }
 };
-// 数据变动日志数据
-const dataSource = ref([]);
 // 表格列定义
 const columns = ref([
   // {
@@ -135,63 +134,8 @@ const columns = ref([
     key: "deviceMark", ellipsis: true,width: 100
   } 
 ]);
-// 数据加载状态
-const loading = ref(false); 
-// 分页配置
-const pagination = ref({
-  current: 1,
-  pageSize: 10,
-  total: 0,
-  showSizeChanger: true,
-  showQuickJumper: true,
-  showTotal: (total) => `共 ${total} 条记录`,
-});  
-// 搜索关键字
-const searchKeyword = ref(""); 
-// 搜索处理
-const onSearch = (value) => {
-  searchKeyword.value = value;
-  pagination.value.current = 1;
-  loadPermData();
-};
-
-// 加载数据变动日志数据
-const loadPermData = async () => {
-  try {
-    const params = {
-      pageNum: pagination.value.current,
-      pageSize: pagination.value.pageSize,
-      searchKey: searchKeyword.value,
-    };
-    loading.value = true;
-    const response = await GetOSLogPageData(params);
-    loading.value = false;
-    if (response && response.data) {
-      dataSource.value = response.data.data.map((item) => ({
-        ...item,
-        key: item.id,
-      }));
-      pagination.value.total = response.data.total;
-    }
-  } catch (error) {
-    loading.value = false;
-    console.error("加载数据变动日志数据失败:", error);
-    message.error("加载数据变动日志数据失败: " + (error.message || "未知错误"));
-  } finally {
-    loading.value = false;
-  }
-}; 
-// 表格变化处理
-const handleTableChange = (pager, filters, sorter) => {
-  console.log("表格变化:", pager, filters, sorter);
-  pagination.value.current = pager.current;
-  pagination.value.pageSize = pager.pageSize;
-  loadPermData();
-};  
-
-// 组件挂载时的初始化
-onMounted(() => {
-  console.log("数据变动日志管理页面已加载");
-  loadPermData();
-});
+const { dataSource, loading, pagination, load, onSearch, handleTableChange } = useLogPage(
+  GetOSLogPageData, detail => message.error(`加载数据变动日志数据失败：${detail}`),
+);
+onMounted(load);
 </script>

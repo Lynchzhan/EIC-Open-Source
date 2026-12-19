@@ -138,7 +138,7 @@ def bind_routes(app, *, dependencies: Dependencies, runtime: RuntimeBindings, cu
 
 
     @app.get("/api/AIChatHistorys/Stream")
-    async def chat_stream(requestId: str = Query(...), authorization: str | None = Header(default=None), eic_stream_token: str | None = Cookie(default=None), session: AsyncSession = Depends(get_session), last_event_id: str | None = Header(default=None, alias="Last-Event-ID"), afterEventId: str | None = Query(default=None)) -> StreamingResponse:
+    async def chat_stream(requestId: str = Query(...), authorization: str | None = Header(default=None), eic_stream_token: str | None = Cookie(default=None), last_event_id: str | None = Header(default=None, alias="Last-Event-ID"), afterEventId: str | None = Query(default=None)) -> StreamingResponse:
         raw_token = None
         if authorization and authorization.lower().startswith("bearer "):
             raw_token = authorization.split(" ", 1)[1].strip()
@@ -146,13 +146,15 @@ def bind_routes(app, *, dependencies: Dependencies, runtime: RuntimeBindings, cu
             raw_token = eic_stream_token
         if not raw_token:
             raise HTTPException(status_code=401, detail={"code": 401, "errMsg": "\u6d41\u5f0f\u4f1a\u8bdd\u5df2\u5931\u6548"})
-        try:
-            token = decode_access_token(raw_token)
-            principal = await resolve_identity(token, session)
-        except (jwt.PyJWTError, KeyError, ValueError, TypeError) as exc:
-            raise HTTPException(status_code=401, detail={"code": 401, "errMsg": "\u6d41\u5f0f\u4f1a\u8bdd\u5df2\u5931\u6548"}) from exc
-        await dependencies.ensure_permission("ai.chat.write", principal, session)
-        await dependencies.require_owned_chat_request(session, principal, requestId)
+        # SSE 内部使用独立短会话，鉴权连接在发送响应前归还连接池。
+        async with runtime.sessions() as session:
+            try:
+                token = decode_access_token(raw_token)
+                principal = await resolve_identity(token, session)
+            except (jwt.PyJWTError, KeyError, ValueError, TypeError) as exc:
+                raise HTTPException(status_code=401, detail={"code": 401, "errMsg": "\u6d41\u5f0f\u4f1a\u8bdd\u5df2\u5931\u6548"}) from exc
+            await dependencies.ensure_permission("ai.chat.write", principal, session)
+            await dependencies.require_owned_chat_request(session, principal, requestId)
         after_sequence = 0
         for cursor in (afterEventId, last_event_id):
             if not cursor:

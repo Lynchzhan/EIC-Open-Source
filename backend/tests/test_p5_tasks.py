@@ -301,6 +301,29 @@ def test_downtime_policy_is_explicit_and_persistent(monkeypatch, tmp_path, polic
     asyncio.run(run())
 
 
+def test_on_time_run_is_preserved_when_next_due_requires_dst_policy(monkeypatch, tmp_path):
+    async def run():
+        async with fixture_db(monkeypatch, tmp_path) as (sessions, _):
+            due = datetime(2026, 3, 7, 7, 30, tzinfo=UTC)
+            async with sessions() as s:
+                task = await s.get(ScheduledTask, 200)
+                task.cron, task.time_zone, task.schedule_policy = "30 2 * * *", "America/New_York", "hold"
+                task.next_run_at = due
+                await s.commit()
+            async with sessions() as s:
+                events = await tasks.scan_due(s, due + timedelta(seconds=1))
+                await s.commit()
+            assert len(events) == 1
+            assert (await outbox.consume_event({}, events[0], 1))["status"] == "success"
+            async with sessions() as s:
+                task = await s.get(ScheduledTask, 200)
+                result = (await s.scalars(select(TaskRun))).one()
+                assert schedule.utc(result.scheduled_for) == due and result.status == "success"
+                assert task.status == "schedule_held" and task.next_run_at is None
+                assert await tasks.scan_due(s, due + timedelta(days=1)) == []
+    asyncio.run(run())
+
+
 def test_two_schedulers_share_plan_intent(monkeypatch, tmp_path):
     async def run():
         async with fixture_db(monkeypatch, tmp_path) as (sessions, _):

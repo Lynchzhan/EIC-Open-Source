@@ -2,7 +2,7 @@
 import { ref, computed, nextTick, watch, onUnmounted } from 'vue'
 import { getAIChatHistorysPageData, getChatEvents } from '../../api/ai/aichathistorys'
 import { latestRequestId } from './chatApproval'
-import { restoreHistoryEvents, deduplicateHistoryProjections } from './chatHistoryEvents'
+import { restoreHistoryEvents, deduplicateHistoryProjections, fetchHistoryEventContent, applyHistoryEventRetry } from './chatHistoryEvents'
 import { restoreRunFromHistory } from './chatRunState'
 
 export function useChatHistory({ activeConversationId, messages, isActiveConversation,
@@ -13,6 +13,8 @@ export function useChatHistory({ activeConversationId, messages, isActiveConvers
   const historyUnavailable = computed(() =>
     (loadingMessages.value && loadingHistoryPage.value === 1) || historyError.value?.page === 1)
   let controller = null
+  let eventRetryController = null
+  const retryingEventId = ref(null)
   let disposed = false
   const compareChatMessages = (a, b) => {
     const timeDifference = (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0);
@@ -25,6 +27,7 @@ export function useChatHistory({ activeConversationId, messages, isActiveConvers
     if (!isActiveConversation(chatId)) return;
     if (page !== 1 && (loadingMessages.value || !hasMoreMessages.value)) return;
   
+    invalidateEventRetry();
     controller?.abort();
     controller = new AbortController();
     const signal = controller.signal;
@@ -101,7 +104,7 @@ export function useChatHistory({ activeConversationId, messages, isActiveConvers
           // 审批/Trace 读取期间可能已切换会话，旧分页状态不得回写当前会话。
           if (String(activeConversationId.value) !== String(chatId) || disposed || seq !== historyLoadSeq) return;
         } else {
-          messages.value = deduplicateHistoryProjections([...new Map([...historyMessages, ...messages.value]
+          messages.value = deduplicateHistoryProjections([...new Map([...messages.value, ...historyMessages]
             .map(item => [String(item.id), item])).values()]).sort(compareChatMessages);
         }
   
@@ -136,17 +139,51 @@ export function useChatHistory({ activeConversationId, messages, isActiveConvers
       loadChatHistory(activeConversationId.value, currentPage.value + 1);
     }
   };
-  
-  
+
+  async function retryHistoryEvents(row) {
+    const chatId = activeConversationId.value;
+    if (!chatId || !row.requestId || loadingMessages.value || eventRetryController) return;
+    const requestId = String(row.requestId);
+    const retry = new AbortController();
+    eventRetryController = retry;
+    retryingEventId.value = requestId;
+    let readingPosition = null;
+    try {
+      const events = await fetchHistoryEventContent(requestId, id => getChatEvents(id, retry.signal));
+      if (retry !== eventRetryController || !isActiveConversation(chatId)) return;
+      readingPosition = captureReadingPosition();
+      messages.value = applyHistoryEventRetry(messages.value, requestId, events).sort(compareChatMessages);
+    } catch (error) {
+      if (retry !== eventRetryController || !isActiveConversation(chatId)) return;
+      const text = loadErrorText(error, '工具与思考记录加载失败');
+      messages.value = messages.value.map(item => String(item.requestId) === requestId && item.eventHistoryError
+        ? { ...item, eventHistoryError: text } : item);
+    } finally {
+      if (retry === eventRetryController) {
+        eventRetryController = null;
+        retryingEventId.value = null;
+        const seq = historyLoadSeq;
+        nextTick(() => { if (seq === historyLoadSeq) restoreReadingPosition(readingPosition, chatId); });
+      }
+    }
+  }
+
+  function invalidateEventRetry() {
+    eventRetryController?.abort();
+    eventRetryController = null;
+    retryingEventId.value = null;
+  }
+
   function invalidateHistory() {
     ++historyLoadSeq
     controller?.abort()
     controller = null
+    invalidateEventRetry()
     loadingMessages.value = false
   }
   watch(activeConversationId, invalidateHistory, { flush:'sync' })
   onUnmounted(() => { disposed = true; invalidateHistory() })
   return { currentPage, hasMoreMessages, loadingMessages, loadingHistoryPage, historyError,
-    historyUnavailable, loadChatHistory, loadMoreMessages, invalidateHistory }
+    historyUnavailable, loadChatHistory, loadMoreMessages, retryHistoryEvents, retryingEventId, invalidateHistory }
 }
 

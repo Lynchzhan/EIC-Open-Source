@@ -63,10 +63,61 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Check frontend source and types
+      - name: Check frontend source, types and behavior
         working-directory: frontend
         run: npm run check
+
+      - name: Run frontend DOM regression in Chrome
+        working-directory: frontend
+        run: |
+          node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 4173 --strictPort > "$RUNNER_TEMP/eic-vite.log" 2>&1 &
+          vite_pid=$!
+          trap 'kill "$vite_pid" 2>/dev/null || true' EXIT
+          url='http://127.0.0.1:4173/tests/safeHtml.html'
+          curl --fail --silent --show-error --retry 10 --retry-connrefused --output /dev/null "$url"
+          timeout 45s google-chrome --headless --no-sandbox --disable-dev-shm-usage \
+            --user-data-dir="$RUNNER_TEMP/eic-chrome" --dump-dom "$url" > "$RUNNER_TEMP/eic-dom.html"
+          grep -F 'data-result="pass"' "$RUNNER_TEMP/eic-dom.html"
 
       - name: Build and audit frontend bundle
         working-directory: frontend
         run: npm run build
+
+  windows-quick-start:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend for Windows quick start
+        working-directory: frontend
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+
+      - name: Set up Python 3.11 for Windows quick start
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv for Windows quick start
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install locked backend dependencies for Windows quick start
+        working-directory: backend
+        run: uv sync --locked --extra dev --python 3.11
+
+      - name: Check Windows quick start serves the built frontend
+        working-directory: backend
+        run: |
+          if (-not (Test-Path -LiteralPath '../frontend/dist/index.html')) { throw 'Missing built frontend' }
+          uv run --locked --python 3.11 python -m pytest -q tests/test_frontend_static.py

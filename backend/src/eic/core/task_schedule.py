@@ -4,6 +4,10 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+class DstPolicyRequired(ValueError):
+    """计算后续排程时遇到需要明确策略的夏令时时刻。"""
+
+
 def utc(value):
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
@@ -92,7 +96,7 @@ def next_time(expression, time_zone, after, policy="hold"):
                     if instants[0] > after:
                         candidates.append(instants[0])
             if barriers and (not candidates or min(barriers) <= min(candidates)):
-                raise ValueError("dst_policy_required")
+                raise DstPolicyRequired("dst_policy_required")
             if candidates:
                 return min(candidates)
         day += timedelta(days=1)

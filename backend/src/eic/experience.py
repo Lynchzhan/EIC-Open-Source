@@ -12,23 +12,31 @@ import re
 import secrets
 import sqlite3
 import time
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote
 
+from anyio import CancelScope
 from cryptography.fernet import InvalidToken
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
+from starlette.types import Receive, Scope, Send
 
+from eic.ai.stream_reader import coalesce_text_stream, complete_cleanup, stream_with_heartbeats
 from eic.core.config import get_settings
 from eic.core.database import SessionLocal
 from eic.core.security import decrypt_secret, encrypt_secret, hash_password, verify_password
-from eic.ai.stream_reader import complete_cleanup
+from eic.experience_files import (
+    attachment_path,
+    cleanup_orphans,
+    clear_session_files,
+    parse_attachment,
+)
 from eic.experience_migrations import migrate
-from eic.experience_files import attachment_path, clear_session_files, cleanup_orphans, parse_attachment
 from eic.models import (
     AIApp,
     AIModel,
@@ -58,6 +66,31 @@ RUNNING: dict[str, asyncio.Task] = {}
 
 class CorruptRecord(ValueError):
     """控制库记录不可解析时的明确失败类型。"""
+
+
+class ExperienceChatResponse(StreamingResponse):
+    """在响应任务内关闭事件流，断连时也结算本轮额度。"""
+
+    def __init__(self, events: AsyncGenerator[str, None], settle: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(events, media_type="application/x-ndjson")
+        self.events = events
+        self.settle = settle
+
+    async def stream_response(self, send: Send) -> None:
+        """在事件流创建的上下文内释放流及观测状态。"""
+        try:
+            await super().stream_response(send)
+        finally:
+            with CancelScope(shield=True):
+                await self.events.aclose()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """无论响应是否开始发送，均结束已获准的运行。"""
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                await self.settle()
 
 
 def cancel_running(key):
@@ -265,8 +298,22 @@ def clear_grant_session(db, grant):
         db.execute("DELETE FROM ephemeral.attachments WHERE session_id=?", (key,))
         db.execute("DELETE FROM records WHERE id=?", (key,))
         clear_session_files(key)
+    clear_grant_run(db, grant)
+
+
+def clear_grant_run(db: sqlite3.Connection, grant: dict) -> bool:
+    """释放运行锁并归还尚未开始聊天调用的预留额度。"""
+    units = grant.pop("pendingChatUnits", 0)
+    if units:
+        total = load(db, "usage")
+        total["calls"] -= 1
+        total["tokens"] -= units
+        grant["usedCalls"] -= 1
+        grant["usedTokens"] -= units
+        put(db, "usage", "usage", "global", total)
     grant["busyUntil"] = 0
     grant.pop("busyRun", None)
+    return bool(units)
 
 
 def close_grant(db, grant, reason):
@@ -509,25 +556,34 @@ def require_run(live, state):
         fail(403, "体验权限或运行已调整，本次请求已取消")
 
 
-def reserve(db, state, units):
+def reserve(db: sqlite3.Connection, state: dict, units: int) -> None:
+    """原子预留一次聊天的额度，直到供应商调用开始或运行结束。"""
     grant = load(db, state["grant"])
+    if grant.get("busyUntil", 0) > time.time():
+        fail(409, "当前体验已有请求运行，请等待完成")
+    clear_grant_run(db, grant)
     total = load(db, "usage") or {"calls": 0, "tokens": 0}
     cfg = config(db)
     if (grant["usedCalls"] >= grant["calls"] or grant["usedTokens"] + units > grant["tokens"]
             or total["calls"] >= cfg["globalCalls"] or total["tokens"] + units > cfg["globalTokens"]):
         fail(429, "体验调用次数或 Token 额度不足，请联系管理员")
-    if grant.get("busyUntil", 0) > time.time():
-        fail(409, "当前体验已有请求运行，请等待完成")
     grant["busyUntil"] = time.time() + 200
     state["runId"] = secrets.token_hex(16)
     grant["busyRun"] = state["runId"]
     lock_session(db, state)
     grant["usedCalls"] += 1
     grant["usedTokens"] += units
+    grant["pendingChatUnits"] = units
     total["calls"] += 1
     total["tokens"] += units
     put(db, state["grant"], "grant", grant["tenant"], grant)
     put(db, "usage", "usage", "global", total)
+
+
+def check_turn_input(messages: Sequence[Mapping[str, str]], max_input_tokens: int) -> None:
+    """使用 UTF-8 字节数和消息开销保守校验体验模型的上下文。"""
+    if sum(len(message["content"].encode()) + 64 for message in messages) > max_input_tokens:
+        fail(422, "本次输入超出体验模型上下文范围，请缩短问题")
 
 
 def require_capability(db, state, name):
@@ -946,7 +1002,7 @@ def bind(app, principal_dependency, ensure_permission):
     async def chat(payload: Turn, request: Request):
         token = request.cookies.get(COOKIE)
         admitted = {}
-        def prepare_turn(db):
+        def prepare_turn(db: sqlite3.Connection) -> tuple[dict, str]:
             state = session_state(db, token)
             if payload.web_search:
                 require_capability(db, state, "allow_web_search")
@@ -955,15 +1011,15 @@ def bind(app, principal_dependency, ensure_permission):
             allowed = config(db)["pages" if state["mode"] == "public" else "realPages"]
             if "chat" not in state["pages"] or "chat" not in allowed:
                 fail(403, "聊天页面未开放")
-            history = content(db, state, for_model=True)[-12:]
             if state.get("busyUntil", 0) > time.time():
                 fail(409, "当前体验已有请求运行，请等待完成")
             if state["mode"] == "public":
+                content(db, state, for_model=True)
                 lock_session(db, state)
                 admitted.update(state)
-            return state, prompt_input, history
+            return state, prompt_input
         try:
-            state, prompt_input, history = await database_call(prepare_turn)
+            state, prompt_input = await database_call(prepare_turn)
         except BaseException:
             if admitted.get("runId"):
                 await complete_cleanup(asyncio.to_thread(finish_turn, admitted, {}, "cancelled"))
@@ -979,8 +1035,9 @@ def bind(app, principal_dependency, ensure_permission):
                 selected_model = next(m for m in models if str(m.id) == payload.modelId)
                 search_mode = "disabled"
                 if payload.web_search:
-                    from eic.ai.search import validate_mode, ERRORS
                     from eic.ai.budget import ChatConfigurationError
+                    from eic.ai.search import ERRORS, validate_mode
+
                     try:
                         search_mode = validate_mode(selected_model, get_settings())
                     except ChatConfigurationError as exc:
@@ -997,34 +1054,45 @@ def bind(app, principal_dependency, ensure_permission):
             chosen_kb = list(dict.fromkeys(payload.knowledgeIds + ([str(agent.knowledge_base_id)] if agent and agent.knowledge_base_id else [])))
             if len(chosen_kb) > 2:
                 fail(422, "每次最多检索两个授权知识库")
-            # 按 UTF-8 字节保守预留输入上界，输出固定上限；未知用量不退还预留。
-            history = history[-8:]
-            while sum(len(m["content"].encode()) for m in history) > 12000:
-                history = history[2:]
-            reserve_units = len(system.encode()) + len(prompt_input.encode()) + sum(len(m["content"].encode()) for m in history) + 4096 + len(chosen_kb) * 30000
-            def reserve_turn(db):
+            max_input_tokens = selected_model.max_input_tokens or 131072
+
+            def reserve_turn(db: sqlite3.Connection) -> tuple[dict, list[dict[str, str]]]:
                 live = session_state(db, token)
                 if live["accessVersion"] != state["accessVersion"]:
                     fail(409, "体验权限已更新，请刷新后重新发送")
+                # 历史与额度使用同一事务的快照，其他标签页先完成的回答会进入本轮上下文。
+                history = content(db, live, for_model=True)[-8:]
+                while sum(len(m["content"].encode()) for m in history) > 12000:
+                    history = history[2:]
+                messages = [{"role": "system", "content": system}, *history,
+                            {"role": "user", "content": prompt_input}]
+                check_turn_input(messages, max_input_tokens)
+                # 按 UTF-8 字节预留现有输入、输出及后续检索材料的上界。
+                reserve_units = (sum(len(message["content"].encode()) for message in messages)
+                                 + 4096 + len(chosen_kb) * 30000)
                 reserve(db, live, reserve_units)
                 live["token"] = token
                 admitted.update(live)
-                return live
+                return live, messages
             try:
-                state = await database_call(reserve_turn)
+                state, base_messages = await database_call(reserve_turn)
             except BaseException:
                 if admitted.get("runId"):
                     await complete_cleanup(asyncio.to_thread(finish_turn, admitted, {}, "cancelled"))
                 raise
-        async def stream():
+        usage: dict[str, object] = {}
+        status = "cancelled"
+
+        async def stream() -> AsyncGenerator[str, None]:
             from eic.core.observability import SUPPRESSED
+
+            nonlocal status
             suppression = SUPPRESSED.set(True)
-            usage = {}
-            status = "cancelled"
-            refs = []
+            refs: list[str] = []
             web_citations = []
             retrieval_calls = 0
             task = asyncio.current_task()
+            assert task is not None
             watcher = None
             def verify_run(db):
                 live = session_state(db, token)
@@ -1093,30 +1161,46 @@ def bind(app, principal_dependency, ensure_permission):
                                 refs.extend(redact(str(row.get("content") or row.get("text") or "")[:1500]) for row in result.get("results", [])[:3])
                             await session.rollback()
                         # 使用脱离 ORM 的副本，限制输出，不修改原模型。
-                        from types import SimpleNamespace
-                        model = SimpleNamespace(**{c.name: getattr(selected_model, c.name) for c in selected_model.__table__.columns})
+                        model = AIModel(**{
+                            column.name: getattr(selected_model, column.name)
+                            for column in selected_model.__table__.columns
+                        })
                         model.max_output_tokens = min(model.max_output_tokens or 1024, 1024)
                         search_text = ""
-                        if payload.web_search:
+                        if search_mode == "independent":
+                            from eic.ai.search import independent_search
+
+                            yield event("stage", text="正在检索网页参考资料")
                             await check()
-                            # 搜索额外调用独立计费；保守预留材料和原生上下文上界，不退还未知用量。
-                            units = max(600000, model.max_input_tokens or 131072)
+                            units = max(600000, max_input_tokens)
                             await database_call(lambda db: reserve_external(db, state, units, "allow_web_search"))
-                            if search_mode == "independent":
-                                from eic.ai.search import independent_search
-                                yield event("stage", text="正在检索网页参考资料")
-                                search_text, web_citations = await independent_search(payload.message, get_settings(), tenant_id=int(grant["tenant"]))
-                                await check()
+                            search_text, web_citations = await independent_search(payload.message, get_settings(), tenant_id=int(grant["tenant"]))
+                            await check()
                         turn_input = prompt_input + search_text
-                        messages = [{"role": "system", "content": system + ("\n授权参考资料：\n" + "\n".join(refs) if refs else "")}, *history, {"role": "user", "content": turn_input}]
-                        if sum(len(m["content"].encode()) + 64 for m in messages) > (model.max_input_tokens or 131072):
-                            fail(422, "本次输入超出体验模型上下文范围，请缩短问题")
+                        messages = [
+                            {"role": "system", "content": system + ("\n授权参考资料：\n" + "\n".join(refs) if refs else "")},
+                            *base_messages[1:-1],
+                            {"role": "user", "content": turn_input},
+                        ]
+                        check_turn_input(messages, max_input_tokens)
                         yield event("stage", text="模型正在生成，体验请求不发送到 Langfuse")
-                        from eic.ai.stream_reader import coalesce_text_stream, stream_with_heartbeats
                         await check()
+                        native_search = search_mode == "native"
+
+                        def start_chat_call(db: sqlite3.Connection) -> None:
+                            if native_search:
+                                reserve_external(db, state, max(600000, max_input_tokens), "allow_web_search")
+                            else:
+                                verify_run(db)
+                            current = load(db, state["grant"])
+                            # 开始供应商调用后，用量未知时保留预留，避免重复使用额度。
+                            current.pop("pendingChatUnits", None)
+                            put(db, state["grant"], "grant", current["tenant"], current)
+
+                        await database_call(start_chat_call)
                         source = stream_with_heartbeats(coalesce_text_stream(stream_chat_completion(
                             model, turn_input, messages=messages, usage_sink=usage,
-                            native_search=payload.web_search and search_mode == "native", citation_sink=web_citations)), heartbeat_interval=5)
+                            native_search=native_search, citation_sink=web_citations)), heartbeat_interval=5)
                         # 完整生成后统一脱敏，避免凭据跨多个流分片泄漏。
                         raw_answer = ""
                         try:
@@ -1178,15 +1262,16 @@ def bind(app, principal_dependency, ensure_permission):
                     if watcher:
                         await asyncio.gather(watcher, return_exceptions=True)
                 finally:
-                    try:
-                        if RUNNING.get(state["key"]) is task:
-                            RUNNING.pop(state["key"], None)
-                        await complete_cleanup(asyncio.to_thread(finish_turn, state, usage, status))
-                    finally:
-                        SUPPRESSED.reset(suppression)
-        return StreamingResponse(stream(), media_type="application/x-ndjson")
+                    if RUNNING.get(state["key"]) is task:
+                        RUNNING.pop(state["key"], None)
+                    SUPPRESSED.reset(suppression)
 
-    def finish_turn(state, usage, status):
+        async def settle() -> None:
+            await complete_cleanup(asyncio.to_thread(finish_turn, state, usage, status))
+
+        return ExperienceChatResponse(stream(), settle)
+
+    def finish_turn(state: dict, usage: dict, status: str) -> None:
         with database() as db:
             current = load(db, state["key"])
             if current and current.get("busyRun") == state.get("runId"):
@@ -1196,12 +1281,11 @@ def bind(app, principal_dependency, ensure_permission):
             if state["mode"] == "real":
                 g = load(db, state["grant"])
                 if g and g.get("busyRun") == state.get("runId"):
-                    g["busyUntil"] = 0
-                    g.pop("busyRun", None)
+                    released = clear_grant_run(db, g)
                     g["lastStatus"] = status
                     reported = usage.get("total_tokens")
                     known = type(reported) is int and valid_number(reported)
-                    g["usageSource"] = "provider" if known else "unknown_reserved"
+                    g["usageSource"] = "not_called" if released else ("provider" if known else "unknown_reserved")
                     g["reportedTokens"] = g.get("reportedTokens", 0) + (reported if known else 0)
                     g["costStatus"] = "unavailable_no_provider_price"
                     audit(g, "run_" + status)
@@ -1279,8 +1363,10 @@ def bind(app, principal_dependency, ensure_permission):
                 if row["id"].startswith("session:"):
                     cancel_running(row["id"])
                     clear_session_files(row["id"])
-                value["busyUntil"] = 0
-                value.pop("busyRun", None)
+                    value["busyUntil"] = 0
+                    value.pop("busyRun", None)
+                else:
+                    clear_grant_run(db, value)
                 db.execute("UPDATE records SET data=? WHERE id=?", (json.dumps(value), row["id"]))
         return {"ok": True}
 
@@ -1406,8 +1492,7 @@ def bind(app, principal_dependency, ensure_permission):
                     active["busyUntil"] = 0
                     active.pop("busyRun", None)
                     put(db, key, "session", "ephemeral", active)
-            current["busyUntil"] = 0
-            current.pop("busyRun", None)
+            clear_grant_run(db, current)
             audit(current, "updated")
             if grant_status(current) == "expired":
                 close_grant(db, current, "expired")

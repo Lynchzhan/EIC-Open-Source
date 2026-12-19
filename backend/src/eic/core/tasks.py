@@ -2,6 +2,7 @@
 from datetime import UTC, datetime, timedelta
 import hashlib
 from sqlalchemy import exists, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from eic.core.ids import new_id
 from eic.core import outbox, task_schedule
 from eic.models import (KnowledgeBase, KnowledgeDocument, Permission, Resource, Role,
@@ -174,11 +175,13 @@ async def stage_run(session, task, *, scheduled_for=None):
     await session.flush()
     event_id = await outbox.stage(session, "scheduled-task", run.id, task.tenant_id,
                                  event_key=key or f"task-run:{run.id}", available_at=scheduled_for)
-    task.status = "pending"
+    if task.status != "schedule_held":
+        task.status = "pending"
     return run.id, event_id
 
 
-async def scan_due(session, now):
+async def scan_due(session: AsyncSession, now: datetime) -> list[int]:
+    """登记已到期的运行，并计算同一任务的后续计划。"""
     now = task_schedule.utc(now)
     await new_id(session)
     tasks = list(await session.scalars(select(ScheduledTask).where(
@@ -199,11 +202,16 @@ async def scan_due(session, now):
         if not await owner_authorized(session, task):
             task.enabled, task.status = False, "permission_revoked"
             continue
+        schedule_held = False
         try:
             normalize_input(task.payload or {})
             await check_input(session, task.tenant_id, task.owner_id, task.payload or {})
             next_due = (task_schedule.next_time(task.cron, task.time_zone, now, task.schedule_policy)
                         if task.task_type == "cron" else None)
+        except task_schedule.DstPolicyRequired:
+            # 后续计划遇到 DST 歧义时仍须登记本次准点运行。
+            next_due = None
+            schedule_held = True
         except ValueError:
             task.status = "schedule_held"
             task.next_run_at = None
@@ -215,4 +223,6 @@ async def scan_due(session, now):
         _, event = await stage_run(session, task, scheduled_for=due)
         events.append(event)
         task.next_run_at = next_due
+        if schedule_held:
+            task.status = "schedule_held"
     return events

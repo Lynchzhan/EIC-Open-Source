@@ -1,16 +1,16 @@
-"""独立 review 回归：脱敏附件路径与回答来源，全部使用临时隔离资源。"""
-from contextlib import asynccontextmanager
+"""体验回归使用临时 SQLite、ASGI 和模拟模型。"""
+import asyncio
 import json
 import sqlite3
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
 from fastapi import HTTPException
+from test_experience_capabilities import authenticate, client, file_sandbox, sandbox, seed
 
-from test_experience_capabilities import (
-    file_sandbox, sandbox, client, seed, authenticate,
-)
+__all__ = ["client", "file_sandbox", "sandbox"]
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -155,3 +155,151 @@ async def test_old_history_without_sources_restores_unchanged(sandbox, client):
     with sandbox.exp.database() as db:
         db.execute("INSERT INTO ephemeral.content VALUES (?,?,?)", (record.key, record.grant["expires"], json.dumps(messages)))
     assert (await client.get("/api/experience/session")).json()["messages"] == messages
+
+
+@pytest.fixture
+def turn_model(sandbox):
+    from eic.ai import providers
+    from eic.models import AIModel
+
+    model = AIModel(id=101, tenant_id=1, enabled=True, model_type="chat",
+                    model_name="synthetic-model", max_input_tokens=512, max_output_tokens=128)
+    messages_seen = []
+
+    @asynccontextmanager
+    async def session():
+        async def rollback():
+            pass
+
+        yield SimpleNamespace(rollback=rollback)
+
+    async def validate(grant, session):
+        return [model], [], []
+
+    async def stream(model, prompt, *, messages, usage_sink, native_search, citation_sink):
+        messages_seen.append(messages)
+        yield "Synthetic answer"
+
+    sandbox.monkeypatch.setattr(sandbox.exp, "SessionLocal", session)
+    sandbox.monkeypatch.setattr(sandbox.exp, "validate_resources", validate)
+    sandbox.monkeypatch.setattr(providers, "stream_chat_completion", stream)
+    return model, messages_seen
+
+
+async def test_oversized_input_does_not_consume_chat_quota(sandbox, client, turn_model):
+    record = seed(sandbox, calls=1)
+    authenticate(client, record)
+    _, messages_seen = turn_model
+
+    rejected = await client.post("/api/experience/chat", json={"message": "a" * 600, "modelId": "101"})
+    assert rejected.status_code == 422
+    assert "超出体验模型上下文范围" in rejected.text
+    assert not messages_seen
+    with sandbox.exp.database() as db:
+        grant = sandbox.exp.load(db, record.grant_id)
+        assert (grant["usedCalls"], grant["usedTokens"]) == (0, 0)
+        assert sandbox.exp.load(db, "usage") is None
+
+    valid = await client.post("/api/experience/chat", json={"message": "hello", "modelId": "101"})
+    assert any(json.loads(line)["type"] == "done" for line in valid.text.splitlines())
+    assert len(messages_seen) == 1
+
+
+async def test_oversized_search_material_refunds_chat_but_keeps_search_quota(sandbox, client, turn_model):
+    from eic.ai import search
+
+    record = seed(sandbox, allow_web_search=True, calls=2, tokens=1000000)
+    authenticate(client, record)
+    _, messages_seen = turn_model
+    searches = []
+
+    async def independent(query, settings, *, tenant_id):
+        searches.append(query)
+        return "a" * 600, []
+
+    sandbox.monkeypatch.setattr(search, "validate_mode", lambda model, settings: "independent")
+    sandbox.monkeypatch.setattr(search, "independent_search", independent)
+    response = await client.post("/api/experience/chat", json={
+        "message": "find this", "modelId": "101", "web_search": True,
+    })
+    assert response.status_code == 200
+    assert json.loads(response.text.splitlines()[-1])["type"] == "error"
+    assert searches == ["find this"]
+    assert not messages_seen
+    with sandbox.exp.database() as db:
+        grant = sandbox.exp.load(db, record.grant_id)
+        assert (grant["usedCalls"], grant["usedTokens"]) == (1, 600000)
+        assert sandbox.exp.load(db, "usage") == {"calls": 1, "tokens": 600000}
+
+    valid = await client.post("/api/experience/chat", json={"message": "hello", "modelId": "101"})
+    assert any(json.loads(line)["type"] == "done" for line in valid.text.splitlines())
+
+
+async def test_real_turn_uses_history_current_at_reservation(sandbox, client, turn_model):
+    record = seed(sandbox)
+    authenticate(client, record)
+    model, messages_seen = turn_model
+    model.max_input_tokens = 4096
+    waiting, resume = asyncio.Event(), asyncio.Event()
+
+    async def validate(grant, session):
+        if not waiting.is_set():
+            waiting.set()
+            await resume.wait()
+        return [model], [], []
+
+    sandbox.monkeypatch.setattr(sandbox.exp, "validate_resources", validate)
+    async with asyncio.TaskGroup() as requests:
+        later = requests.create_task(client.post("/api/experience/chat", json={
+            "message": "follow up", "modelId": "101",
+        }))
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            first = await client.post("/api/experience/chat", json={
+                "message": "first turn", "modelId": "101",
+            })
+        finally:
+            resume.set()
+
+    for response in (first, later.result()):
+        assert response.status_code == 200
+        assert any(json.loads(line)["type"] == "done" for line in response.text.splitlines())
+    assert messages_seen[1][1:] == [
+        {"role": "user", "content": "first turn"},
+        {"role": "assistant", "content": "Synthetic answer"},
+        {"role": "user", "content": "follow up"},
+    ]
+
+
+@pytest.mark.parametrize("disconnect_on", ["http.response.start", "http.response.body"])
+async def test_disconnected_stream_releases_unstarted_chat(sandbox, turn_model, disconnect_on):
+    record = seed(sandbox, calls=1)
+    _, messages_seen = turn_model
+    body = json.dumps({"message": "hello", "modelId": "101"}).encode()
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": "/api/experience/chat", "query_string": b"",
+        "headers": [(b"host", b"experience.test"), (b"content-type", b"application/json"),
+                    (b"x-eic-experience", b"1"), (b"cookie", f"eic_experience={record.token}".encode())],
+    }
+    request_received = False
+
+    async def receive():
+        nonlocal request_received
+        if request_received:
+            await asyncio.Event().wait()
+        request_received = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        if message["type"] == disconnect_on:
+            raise OSError("peer disconnected")
+
+    with pytest.raises(OSError, match="peer disconnected"):
+        await sandbox.app(scope, receive, send)
+    assert not messages_seen
+    with sandbox.exp.database() as db:
+        grant = sandbox.exp.load(db, record.grant_id)
+        assert (grant["usedCalls"], grant["usedTokens"], grant["busyUntil"]) == (0, 0, 0)
+        assert sandbox.exp.load(db, "usage") == {"calls": 0, "tokens": 0}
