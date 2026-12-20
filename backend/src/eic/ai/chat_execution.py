@@ -650,12 +650,8 @@ def bind_routes(*, dependencies: Dependencies, runtime: RuntimeBindings):
                             reader = stream_with_heartbeats(coalesce_text_stream(stream))
                             try:
                                 async for content in reader:
-                                    checked_at = time.monotonic()
-                                    stream_metrics["guardCheckCount"] += 1
-                                    try:
-                                        await guard_execution()
-                                    finally:
-                                        stream_metrics["guardCheckMs"] += (time.monotonic() - checked_at) * 1000
+                                    # 取消与漂移检测由 generation.heartbeat 轮询和每轮 validate_tool_round 覆盖，
+                                    # 此处不再逐批 guard，避免每个合并批次产生一次租约写事务。
                                     if content is None:
                                         stream_metrics["heartbeatCount"] += 1
                                         event = ": keepalive\n\n"

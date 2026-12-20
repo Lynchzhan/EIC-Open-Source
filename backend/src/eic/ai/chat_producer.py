@@ -56,13 +56,9 @@ def bind_routes(*, dependencies: Dependencies, runtime: RuntimeBindings):
         cursor = after_sequence
         terminal_polls = 0
         cancel_wait_started = None
-        next_recovery = 0.0
         poll_delay = 0.1
         next_heartbeat = time.monotonic() + 10
         while True:
-            if time.monotonic() >= next_recovery:
-                await generation.recover_expired(tenant_id=principal.tenant_id, request_id=request_id)
-                next_recovery = time.monotonic() + 3
             async with runtime.sessions() as session:
                 try:
                     _, stored = await dependencies.require_owned_chat_request(session, principal, request_id)

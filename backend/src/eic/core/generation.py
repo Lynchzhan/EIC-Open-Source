@@ -14,6 +14,9 @@ from eic.models import ChatEvent, ChatMessage, GenerationLease
 
 LEASE_SECONDS = 15
 HEARTBEAT_SECONDS = 3
+# 撤销检测为只读轮询，间隔即取消响应延迟上界（秒）。0.5 在取消关闭 4s 窗口内留约 8 倍
+# 余量；调小增加每 producer 的 DB 读，调大拖慢取消生效。实际取其与 HEARTBEAT_SECONDS 的较小值。
+REVOCATION_POLL_SECONDS = 0.5
 OWNER: ContextVar[tuple[int, str] | None] = ContextVar("eic_generation_owner", default=None)
 log = logging.getLogger(__name__)
 PRODUCERS: set[asyncio.Task] = set()
@@ -108,7 +111,7 @@ async def heartbeat(producer_task, stop=None):
         while not stop.is_set():
             # 撤销快速只读轮询；续租仍按原周期，不把每次轮询变成写锁。
             try:
-                await asyncio.wait_for(stop.wait(), min(.1, HEARTBEAT_SECONDS))
+                await asyncio.wait_for(stop.wait(), min(REVOCATION_POLL_SECONDS, HEARTBEAT_SECONDS))
                 return
             except TimeoutError:
                 pass

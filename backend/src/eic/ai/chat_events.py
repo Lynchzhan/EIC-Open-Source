@@ -113,10 +113,10 @@ def bind_routes(*, dependencies: Dependencies, runtime: RuntimeBindings):
         chunks: list[str] = []
         async with runtime.sessions() as session:
             await generation.fence(session)
-            _, user = await dependencies.require_owned_chat_request(session, principal, request_id)
-            if user.status not in {"streaming", "generating"}:
+            _, stored = await dependencies.require_owned_chat_request(session, principal, request_id)
+            if stored.status not in {"streaming", "generating"}:
                 raise generation.LeaseLost("Generation already terminal")
-            user.status, user.token_usage = status, usage
+            stored.status, stored.token_usage = status, usage
             await agent_runtime.runtime_store.finish_for_request(
                 session,
                 tenant_id=principal.tenant_id,
@@ -134,7 +134,7 @@ def bind_routes(*, dependencies: Dependencies, runtime: RuntimeBindings):
             if answer.strip():
                 session.add(ChatMessage(
                     id=await dependencies.new_id(session), tenant_id=principal.tenant_id,
-                    session_id=user.session_id, role="assistant", content=answer,
+                    session_id=stored.session_id, role="assistant", content=answer,
                     request_id=request_id, token_usage=usage, status=status,
                 ))
             sequence = (await session.scalar(select(func.max(ChatEvent.sequence)).where(
